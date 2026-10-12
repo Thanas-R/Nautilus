@@ -1,0 +1,15 @@
+{
+  "name": "nautilus",
+  "private": true,
+  "version": "1.0.0",
+  "license": "GPL-3.0-only",
+  "workspaces": [
+    "frontend"
+  ],
+  "scripts": {
+    "dev": "bun --cwd=frontend run dev",
+    "build": "bun --cwd=frontend run build",
+    "build:dev": "bun --cwd=frontend run build:dev",
+    "lint": "bun --cwd=frontend run lint"
+  }
+}

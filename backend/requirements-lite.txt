@@ -1,0 +1,13 @@
+# Nautilus backend - light requirements (no GPU, no PyTorch, no database server).
+# Enough to run FastAPI + SQLite with the built-in hashing embedder:
+#
+#   pip install -r requirements-lite.txt
+#
+# For the full stack (PostgreSQL + pgvector + MiniLM sentence embeddings) use
+# requirements.txt. The single-container Dockerfile uses this lite file.
+fastapi>=0.111.0
+uvicorn[standard]>=0.30.0
+pydantic>=2.6.0
+python-dotenv>=1.0.0
+numpy>=1.26.0
+scipy>=1.11.0
