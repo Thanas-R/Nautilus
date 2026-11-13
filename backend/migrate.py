@@ -1,20 +1,23 @@
+from __future__ import annotations
+
 import hashlib
 import os
 import re
 import sys
 from pathlib import Path
 
-import psycopg
 from dotenv import load_dotenv
-from psycopg import sql
 
 load_dotenv()
+load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 
 MIGRATIONS_DIR = Path(__file__).parent / "migrations"
 APP_ROLE = "nautilus_app"
-MIGRATION_LOCK_KEY = 727_001 #random number
+MIGRATION_LOCK_KEY = 727_001  # Arbitrary but stable lock id.
 
-def ensure_app_role(conn: psycopg.Connection, password: str) -> None:
+def ensure_app_role(conn, password: str) -> None:
+    from psycopg import sql
+
     exists = conn.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (APP_ROLE,)).fetchone()
     verb = "ALTER" if exists else "CREATE"
     conn.execute(
@@ -30,6 +33,8 @@ def ensure_app_role(conn: psycopg.Connection, password: str) -> None:
 
 
 def migrate(owner_url: str, app_password: str) -> int:
+    import psycopg
+
     files = sorted(p for p in MIGRATIONS_DIR.glob("*.sql") if re.match(r"^\d{4}_", p.name))
     applied_now = 0
 
@@ -77,6 +82,18 @@ def migrate(owner_url: str, app_password: str) -> int:
 if __name__ == "__main__":
     owner = os.getenv("OWNER_DATABASE_URL")
     password = os.getenv("APP_DB_PASSWORD")
+    database_url = os.getenv("DATABASE_URL", "")
+
+    # SQLite mode (the no-server default): there is nothing to migrate, the
+    # schema is created by database.open_pool() on startup.
+    if not database_url.startswith(("postgresql://", "postgres://")):
+        import database
+
+        database.open_pool()
+        print(f"Storage ready: {database.describe()} - no PostgreSQL migrations needed.")
+        database.close_pool()
+        sys.exit(0)
+
     if not owner or not password:
         sys.exit("OWNER_DATABASE_URL and APP_DB_PASSWORD must be set (see .env.example)")
     migrate(owner, password)
