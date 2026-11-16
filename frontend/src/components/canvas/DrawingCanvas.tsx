@@ -1,6 +1,7 @@
-import { useRef, useEffect, useCallback, useState, forwardRef, useImperativeHandle } from "react";
+import { useRef, useEffect, useCallback, useState, forwardRef, useImperativeHandle, useMemo } from "react";
 import { DrawingTool } from "./DrawingToolbar";
 import getStroke from "perfect-freehand";
+import { storageKey } from "@/lib/storage";
 
 interface Point {
   x: number;
@@ -42,6 +43,8 @@ interface DrawingCanvasProps {
   width: number;
   height: number;
   viewport?: Viewport;
+  /** Storage namespace for this canvas; drawings never leak between boards. */
+  storageId: string;
 }
 
 export interface DrawingCanvasHandle {
@@ -58,16 +61,21 @@ interface HistoryState {
   texts: TextElement[];
 }
 
-const STORAGE_KEY = "turtle-canvas-drawings";
-const SHAPES_STORAGE_KEY = "turtle-canvas-shapes";
-const TEXTS_STORAGE_KEY = "turtle-canvas-texts";
+const drawingKeys = (storageId: string) => {
+  const suffix = storageId || "scratch";
+  return {
+    strokes: storageKey(`drawings-${suffix}`),
+    shapes: storageKey(`drawing-shapes-${suffix}`),
+    texts: storageKey(`drawing-texts-${suffix}`),
+  };
+};
 
-const loadStrokes = (): Stroke[] => { try { const s = localStorage.getItem(STORAGE_KEY); return s ? JSON.parse(s) : []; } catch { return []; } };
-const loadShapes = (): Shape[] => { try { const s = localStorage.getItem(SHAPES_STORAGE_KEY); return s ? JSON.parse(s) : []; } catch { return []; } };
-const loadTexts = (): TextElement[] => { try { const s = localStorage.getItem(TEXTS_STORAGE_KEY); return s ? JSON.parse(s) : []; } catch { return []; } };
-const saveStrokes = (d: Stroke[]) => { try { localStorage.setItem(STORAGE_KEY, JSON.stringify(d)); } catch {} };
-const saveShapes = (d: Shape[]) => { try { localStorage.setItem(SHAPES_STORAGE_KEY, JSON.stringify(d)); } catch {} };
-const saveTexts = (d: TextElement[]) => { try { localStorage.setItem(TEXTS_STORAGE_KEY, JSON.stringify(d)); } catch {} };
+const loadStrokes = (key: string): Stroke[] => { try { const s = localStorage.getItem(key); return s ? JSON.parse(s) : []; } catch { return []; } };
+const loadShapes = (key: string): Shape[] => { try { const s = localStorage.getItem(key); return s ? JSON.parse(s) : []; } catch { return []; } };
+const loadTexts = (key: string): TextElement[] => { try { const s = localStorage.getItem(key); return s ? JSON.parse(s) : []; } catch { return []; } };
+const saveStrokes = (key: string, d: Stroke[]) => { try { localStorage.setItem(key, JSON.stringify(d)); } catch { /* storage unavailable */ } };
+const saveShapes = (key: string, d: Shape[]) => { try { localStorage.setItem(key, JSON.stringify(d)); } catch { /* storage unavailable */ } };
+const saveTexts = (key: string, d: TextElement[]) => { try { localStorage.setItem(key, JSON.stringify(d)); } catch { /* storage unavailable */ } };
 
 function getSvgPathFromStroke(points: number[][]) {
   if (!points.length) return "";
@@ -86,12 +94,13 @@ function getSvgPathFromStroke(points: number[][]) {
 }
 
 export const DrawingCanvas = forwardRef<DrawingCanvasHandle, DrawingCanvasProps>(
-  function DrawingCanvas({ isActive, tool, width, height, viewport = { x: 0, y: 0, zoom: 1 } }, ref) {
+  function DrawingCanvas({ isActive, tool, width, height, viewport = { x: 0, y: 0, zoom: 1 }, storageId }, ref) {
+    const keys = useMemo(() => drawingKeys(storageId), [storageId]);
     const canvasRef = useRef<HTMLCanvasElement>(null);
     const [isDrawing, setIsDrawing] = useState(false);
-    const [strokes, setStrokes] = useState<Stroke[]>(loadStrokes);
-    const [shapes, setShapes] = useState<Shape[]>(loadShapes);
-    const [texts, setTexts] = useState<TextElement[]>(loadTexts);
+    const [strokes, setStrokes] = useState<Stroke[]>(() => loadStrokes(keys.strokes));
+    const [shapes, setShapes] = useState<Shape[]>(() => loadShapes(keys.shapes));
+    const [texts, setTexts] = useState<TextElement[]>(() => loadTexts(keys.texts));
     const [currentStroke, setCurrentStroke] = useState<Point[]>([]);
     const [currentWorldStroke, setCurrentWorldStroke] = useState<Point[]>([]);
     const [shapeStart, setShapeStart] = useState<Point | null>(null);
@@ -105,68 +114,68 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandle, DrawingCanvasProps>
     const [textInputValue, setTextInputValue] = useState("");
     const textInputRef = useRef<HTMLTextAreaElement>(null);
 
-    const [history, setHistory] = useState<HistoryState[]>([]);
-    const [historyIndex, setHistoryIndex] = useState(-1);
+    // Drawing history is kept in refs so a fast stroke/shape/text sequence
+    // commits one coherent snapshot instead of racing separate state updates.
+    const [, setHistoryVersion] = useState(0);
+    const historyRef = useRef<HistoryState[]>([
+      { strokes: loadStrokes(keys.strokes), shapes: loadShapes(keys.shapes), texts: loadTexts(keys.texts) },
+    ]);
+    const historyIndexRef = useRef(0);
 
-    const canUndo = historyIndex > 0;
-    const canRedo = historyIndex < history.length - 1;
+    const canUndo = historyIndexRef.current > 0;
+    const canRedo = historyIndexRef.current < historyRef.current.length - 1;
 
     const isShapeTool = ["rectangle", "circle", "arrow", "line"].includes(tool.type);
     const isTextTool = tool.type === "text";
 
-    useEffect(() => {
-      if (history.length === 0) {
-        const initialState = { strokes: loadStrokes(), shapes: loadShapes(), texts: loadTexts() };
-        setHistory([initialState]);
-        setHistoryIndex(0);
-      }
+    const saveToHistory = useCallback((newStrokes: Stroke[], newShapes: Shape[], newTexts: TextElement[]) => {
+      const next = historyRef.current.slice(0, historyIndexRef.current + 1);
+      next.push(JSON.parse(JSON.stringify({ strokes: newStrokes, shapes: newShapes, texts: newTexts })) as HistoryState);
+      while (next.length > 50) next.shift();
+      historyRef.current = next;
+      historyIndexRef.current = next.length - 1;
+      setHistoryVersion((version) => version + 1);
     }, []);
 
-    const saveToHistory = useCallback((newStrokes: Stroke[], newShapes: Shape[], newTexts: TextElement[]) => {
-      setHistory(prev => {
-        const newHistory = prev.slice(0, historyIndex + 1);
-        newHistory.push({ strokes: newStrokes, shapes: newShapes, texts: newTexts });
-        if (newHistory.length > 50) newHistory.shift();
-        return newHistory;
-      });
-      setHistoryIndex(prev => Math.min(prev + 1, 49));
-    }, [historyIndex]);
+    const restoreHistory = useCallback((index: number) => {
+      const state = historyRef.current[index];
+      if (!state) return;
+      setStrokes(JSON.parse(JSON.stringify(state.strokes)) as Stroke[]);
+      setShapes(JSON.parse(JSON.stringify(state.shapes)) as Shape[]);
+      setTexts(JSON.parse(JSON.stringify(state.texts)) as TextElement[]);
+      historyIndexRef.current = index;
+      setHistoryVersion((version) => version + 1);
+    }, []);
 
-    useEffect(() => { saveStrokes(strokes); }, [strokes]);
-    useEffect(() => { saveShapes(shapes); }, [shapes]);
-    useEffect(() => { saveTexts(texts); }, [texts]);
+    const undoDrawing = useCallback(() => {
+      if (historyIndexRef.current > 0) restoreHistory(historyIndexRef.current - 1);
+    }, [restoreHistory]);
+
+    const redoDrawing = useCallback(() => {
+      if (historyIndexRef.current < historyRef.current.length - 1) restoreHistory(historyIndexRef.current + 1);
+    }, [restoreHistory]);
+
+    const clearAll = useCallback(() => {
+      setStrokes([]);
+      setShapes([]);
+      setTexts([]);
+      saveToHistory([], [], []);
+      localStorage.removeItem(keys.strokes);
+      localStorage.removeItem(keys.shapes);
+      localStorage.removeItem(keys.texts);
+    }, [saveToHistory, keys]);
+
+    useEffect(() => { saveStrokes(keys.strokes, strokes); }, [keys.strokes, strokes]);
+    useEffect(() => { saveShapes(keys.shapes, shapes); }, [keys.shapes, shapes]);
+    useEffect(() => { saveTexts(keys.texts, texts); }, [keys.texts, texts]);
 
     useImperativeHandle(ref, () => ({
-      clearAll: () => {
-        setStrokes([]);
-        setShapes([]);
-        setTexts([]);
-        saveToHistory([], [], []);
-        localStorage.removeItem(STORAGE_KEY);
-        localStorage.removeItem(SHAPES_STORAGE_KEY);
-        localStorage.removeItem(TEXTS_STORAGE_KEY);
-      },
-      undo: () => {
-        if (historyIndex > 0) {
-          const state = history[historyIndex - 1];
-          setStrokes(state.strokes);
-          setShapes(state.shapes);
-          setTexts(state.texts);
-          setHistoryIndex(historyIndex - 1);
-        }
-      },
-      redo: () => {
-        if (historyIndex < history.length - 1) {
-          const state = history[historyIndex + 1];
-          setStrokes(state.strokes);
-          setShapes(state.shapes);
-          setTexts(state.texts);
-          setHistoryIndex(historyIndex + 1);
-        }
-      },
+      clearAll,
+      undo: undoDrawing,
+      redo: redoDrawing,
       canUndo,
       canRedo,
-    }), [historyIndex, history, canUndo, canRedo, saveToHistory]);
+    }), [clearAll, undoDrawing, redoDrawing, canUndo, canRedo]);
 
     const screenToWorld = useCallback((point: Point): Point => ({
       x: (point.x - viewport.x) / viewport.zoom,
@@ -182,7 +191,7 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandle, DrawingCanvasProps>
       const canvas = canvasRef.current;
       if (!canvas) return { x: 0, y: 0 };
       const rect = canvas.getBoundingClientRect();
-      return { x: e.clientX - rect.left, y: e.clientY - rect.top, pressure: (e as any).pressure || 0.5 };
+      return { x: e.clientX - rect.left, y: e.clientY - rect.top, pressure: 0.5 };
     }, []);
 
     // Commit text input
@@ -358,11 +367,36 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandle, DrawingCanvasProps>
       ctx.strokeStyle = shapeTool.color;
       ctx.lineWidth = shapeTool.size * viewport.zoom;
       ctx.lineCap = "round"; ctx.lineJoin = "round";
+      // Optional dash pattern, scaled with the brush so a big dashed arrow
+      // doesn't read as a solid one while zoomed out.
+      if (shapeTool.dashed) {
+        const dash = Math.max(5, shapeTool.size * 2.5) * viewport.zoom;
+        ctx.setLineDash([dash, dash * 0.75]);
+      } else {
+        ctx.setLineDash([]);
+      }
       ctx.globalAlpha = isPreview ? 0.5 : 1;
+      const fillShape = () => {
+        if (!shapeTool.fill) return;
+        ctx.save();
+        ctx.globalAlpha = isPreview ? 0.12 : 0.18;
+        ctx.fillStyle = shapeTool.color;
+        if (shapeType === "rectangle") {
+          ctx.fillRect(start.x, start.y, end.x - start.x, end.y - start.y);
+        } else {
+          const rx = Math.abs(end.x - start.x) / 2, ry = Math.abs(end.y - start.y) / 2;
+          ctx.beginPath();
+          ctx.ellipse(start.x + (end.x - start.x) / 2, start.y + (end.y - start.y) / 2, rx, ry, 0, 0, 2 * Math.PI);
+          ctx.fill();
+        }
+        ctx.restore();
+      };
       switch (shapeType) {
-        case "rectangle": ctx.strokeRect(start.x, start.y, end.x - start.x, end.y - start.y); break;
+        case "rectangle": fillShape(); ctx.strokeRect(start.x, start.y, end.x - start.x, end.y - start.y); break;
         case "circle": {
           const rx = Math.abs(end.x - start.x) / 2, ry = Math.abs(end.y - start.y) / 2;
+          fillShape();
+          ctx.beginPath();
           ctx.ellipse(start.x + (end.x - start.x) / 2, start.y + (end.y - start.y) / 2, rx, ry, 0, 0, 2 * Math.PI);
           ctx.stroke(); break;
         }
@@ -377,6 +411,7 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandle, DrawingCanvasProps>
         }
         case "line": ctx.moveTo(start.x, start.y); ctx.lineTo(end.x, end.y); ctx.stroke(); break;
       }
+      ctx.setLineDash([]);
       ctx.globalAlpha = 1;
     }, [viewport.zoom]);
 

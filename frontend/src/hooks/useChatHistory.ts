@@ -1,5 +1,7 @@
 import { useState, useCallback, useEffect, useRef } from "react";
 import { toast } from "sonner";
+import { storageKey } from "@/lib/storage";
+import { deleteBoard, listBoards, saveBoard } from "@/lib/api";
 
 export interface ChatSession {
   id: string;
@@ -10,67 +12,30 @@ export interface ChatSession {
   updated_at: string;
 }
 
-const SESSIONS_KEY = "caveat-chat-sessions";
-const SESSION_ID_KEY = "caveat-active-session";
+const SESSIONS_KEY = storageKey("chat-sessions");
+const SESSION_ID_KEY = storageKey("active-session");
 
 function generateUUID(): string {
-  return crypto.randomUUID
-    ? crypto.randomUUID()
-    : "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => {
-        const r = (Math.random() * 16) | 0;
-        return (c === "x" ? r : (r & 0x3) | 0x8).toString(16);
-      });
-}
-
-function isValidIsoDate(value: unknown): value is string {
-  return typeof value === "string" && !Number.isNaN(new Date(value).getTime());
-}
-
-function normalizeSession(raw: unknown): ChatSession | null {
-  if (!raw || typeof raw !== "object") return null;
-
-  const session = raw as Partial<ChatSession>;
-  if (!session.id) return null;
-
-  const now = new Date().toISOString();
-
-  return {
-    id: session.id,
-    name: typeof session.name === "string" && session.name.trim() ? session.name.trim() : "New Canvas",
-    icon: typeof session.icon === "string" && session.icon.trim() ? session.icon : "bx-bulb",
-    canvas_id: typeof session.canvas_id === "string" && session.canvas_id.trim() ? session.canvas_id : generateUUID(),
-    created_at: isValidIsoDate(session.created_at) ? session.created_at : now,
-    updated_at: isValidIsoDate(session.updated_at) ? session.updated_at : now,
-  };
-}
-
-function sortSessions(sessions: ChatSession[]) {
-  return [...sessions].sort(
-    (a, b) => new Date(b.updated_at).getTime() - new Date(a.updated_at).getTime()
-  );
-}
-
-function normalizeSessions(rawSessions: unknown): ChatSession[] {
-  if (!Array.isArray(rawSessions)) return [];
-
-  const seen = new Set<string>();
-  const normalized: ChatSession[] = [];
-
-  rawSessions.forEach((entry) => {
-    const session = normalizeSession(entry);
-    if (!session || seen.has(session.id)) return;
-    seen.add(session.id);
-    normalized.push(session);
-  });
-
-  return sortSessions(normalized);
+  return crypto.randomUUID ? crypto.randomUUID() : 
+    'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+      const r = Math.random() * 16 | 0;
+      return (c === 'x' ? r : (r & 0x3 | 0x8)).toString(16);
+    });
 }
 
 function loadSessionsFromStorage(): ChatSession[] {
   try {
     const raw = localStorage.getItem(SESSIONS_KEY);
     if (!raw) return [];
-    return normalizeSessions(JSON.parse(raw));
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    // Deduplicate by id on load
+    const seen = new Set<string>();
+    return parsed.filter((s: ChatSession) => {
+      if (!s.id || seen.has(s.id)) return false;
+      seen.add(s.id);
+      return true;
+    });
   } catch {
     return [];
   }
@@ -78,7 +43,7 @@ function loadSessionsFromStorage(): ChatSession[] {
 
 function saveSessionsToStorage(sessions: ChatSession[]) {
   try {
-    localStorage.setItem(SESSIONS_KEY, JSON.stringify(sortSessions(sessions)));
+    localStorage.setItem(SESSIONS_KEY, JSON.stringify(sessions));
   } catch (e) {
     console.error("Failed to save sessions:", e);
   }
@@ -99,18 +64,19 @@ function saveActiveSessionId(id: string | null) {
     } else {
       localStorage.removeItem(SESSION_ID_KEY);
     }
-  } catch {}
+  } catch {
+    // Storage unavailable: the active board simply is not remembered.
+  }
 }
 
 function createSessionSync(): ChatSession {
   const id = generateUUID();
   const canvasId = generateUUID();
   const now = new Date().toISOString();
-
   return {
     id,
     name: "New Canvas",
-    icon: "bx-bulb",
+    icon: "lightbulb",
     canvas_id: canvasId,
     created_at: now,
     updated_at: now,
@@ -120,43 +86,104 @@ function createSessionSync(): ChatSession {
 export function useChatHistory() {
   const [sessions, setSessions] = useState<ChatSession[]>(() => loadSessionsFromStorage());
   const [activeSessionId, setActiveSessionId] = useState<string | null>(() => loadActiveSessionId());
-  const [isLoading] = useState(false);
+  const [isLoading, setIsLoading] = useState(false);
   const lastCreatedRef = useRef<number>(0);
   const initializedRef = useRef(false);
+  const remoteSyncedRef = useRef(false);
   const sessionsRef = useRef(sessions);
 
+  // Keep sessionsRef in sync
   useEffect(() => {
     sessionsRef.current = sessions;
   }, [sessions]);
 
+  // Persist sessions whenever they change
   useEffect(() => {
     saveSessionsToStorage(sessions);
   }, [sessions]);
 
+  // Persist active session id
   useEffect(() => {
     saveActiveSessionId(activeSessionId);
   }, [activeSessionId]);
 
+  // On mount: ensure at least one session exists, fix activeSessionId
   useEffect(() => {
     if (initializedRef.current) return;
     initializedRef.current = true;
 
     setSessions((prev) => {
-      const normalized = normalizeSessions(prev);
-      if (normalized.length === 0) {
+      if (prev.length === 0) {
         const newSession = createSessionSync();
         setActiveSessionId(newSession.id);
         return [newSession];
       }
-
+      // Fix activeSessionId if it doesn't match any session
       const storedActiveId = loadActiveSessionId();
-      if (!storedActiveId || !normalized.find((session) => session.id === storedActiveId)) {
-        setActiveSessionId(normalized[0].id);
+      if (!storedActiveId || !prev.find((s) => s.id === storedActiveId)) {
+        setActiveSessionId(prev[0].id);
       }
-
-      return normalized;
+      return prev;
     });
   }, []);
+
+  // One-time reconciliation with the durable board list. Sessions that the
+  // database has never seen are uploaded (first run after upgrading), and
+  // boards created on another device are adopted. Names stay local unless the
+  // remote copy is newer, so an offline rename is never lost.
+  useEffect(() => {
+    if (remoteSyncedRef.current || sessions.length === 0) return;
+    remoteSyncedRef.current = true;
+    let cancelled = false;
+
+    listBoards()
+      .then((remote) => {
+        if (cancelled) return;
+        const remoteById = new Map(remote.map((board) => [board.id, board]));
+
+        const uploads: Promise<unknown>[] = [];
+        for (const session of sessionsRef.current) {
+          const boardId = session.canvas_id || session.id;
+          if (!remoteById.has(boardId)) {
+            uploads.push(saveBoard(boardId, { name: session.name, icon: session.icon }).catch(() => {}));
+          }
+        }
+        // Uploads run in parallel: a first run with ten old canvases should not
+        // pay ten round trips one after another.
+        void Promise.allSettled(uploads);
+
+        setSessions((prev) => {
+          let changed = false;
+          const next = prev.map((session) => {
+            const board = remoteById.get(session.canvas_id || session.id);
+            if (!board) return session;
+            if ((Date.parse(board.updated_at) || 0) <= (Date.parse(session.updated_at) || 0)) {
+              return session;
+            }
+            changed = true;
+            return { ...session, name: board.name, icon: board.icon, updated_at: board.updated_at };
+          });
+          for (const board of remote) {
+            if (next.some((session) => session.canvas_id === board.id)) continue;
+            next.push({
+              id: board.id,
+              name: board.name,
+              icon: board.icon,
+              canvas_id: board.id,
+              created_at: board.created_at,
+              updated_at: board.updated_at,
+            });
+            changed = true;
+          }
+          return changed ? next : prev;
+        });
+      })
+      .catch(() => {
+        // Backend offline: localStorage keeps the app fully usable.
+      });
+
+    return () => { cancelled = true; };
+  }, [sessions]);
 
   const createSession = useCallback(async (): Promise<ChatSession | null> => {
     const now = Date.now();
@@ -164,66 +191,83 @@ export function useChatHistory() {
       toast.info("Please wait before creating another canvas");
       return null;
     }
-
     lastCreatedRef.current = now;
+
     const newSession = createSessionSync();
-
-    setSessions((prev) => sortSessions([newSession, ...prev]));
+    setSessions((prev) => {
+      // Guard against duplicate
+      if (prev.some((s) => s.id === newSession.id)) return prev;
+      return [newSession, ...prev];
+    });
     setActiveSessionId(newSession.id);
-
+    // Create the durable board immediately so the canvas has somewhere to sync.
+    saveBoard(newSession.canvas_id || newSession.id, {
+      name: newSession.name,
+      icon: newSession.icon,
+    }).catch(() => {});
     return newSession;
   }, []);
 
   const updateSessionName = useCallback(async (sessionId: string, name: string, icon?: string) => {
-    const nextUpdatedAt = new Date().toISOString();
-
     setSessions((prev) =>
-      sortSessions(
-        prev.map((session) =>
-          session.id === sessionId
-            ? {
-                ...session,
-                name: name.trim() || session.name,
-                ...(icon ? { icon } : {}),
-                updated_at: nextUpdatedAt,
-              }
-            : session
-        )
+      prev.map((s) =>
+        s.id === sessionId
+          ? { ...s, name, ...(icon ? { icon } : {}), updated_at: new Date().toISOString() }
+          : s
       )
     );
+    const session = sessionsRef.current.find((s) => s.id === sessionId);
+    if (session) {
+      saveBoard(session.canvas_id || session.id, { name, ...(icon ? { icon } : {}) }).catch(() => {});
+    }
+  }, []);
+
+  const updateSessionIcon = useCallback(async (sessionId: string, icon: string) => {
+    setSessions((prev) =>
+      prev.map((s) => s.id === sessionId ? { ...s, icon, updated_at: new Date().toISOString() } : s)
+    );
+    const session = sessionsRef.current.find((s) => s.id === sessionId);
+    if (session) saveBoard(session.canvas_id || session.id, { icon }).catch(() => {});
   }, []);
 
   const deleteSession = useCallback(async (sessionId: string) => {
-    const session = sessionsRef.current.find((item) => item.id === sessionId);
-
+    // Clean up canvas data using ref for fresh read
+    const session = sessionsRef.current.find((s) => s.id === sessionId);
     if (session?.canvas_id) {
-      localStorage.removeItem(`caveat-canvas-nodes-${session.canvas_id}`);
-      localStorage.removeItem(`caveat-canvas-edges-${session.canvas_id}`);
+      localStorage.removeItem(storageKey(`canvas-nodes-${session.canvas_id}`));
+      localStorage.removeItem(storageKey(`canvas-edges-${session.canvas_id}`));
+      localStorage.removeItem(storageKey(`canvas-saved-${session.canvas_id}`));
+      deleteBoard(session.canvas_id).catch(() => {});
     }
 
     setSessions((prev) => {
-      const remaining = prev.filter((item) => item.id !== sessionId);
+      const remaining = prev.filter((s) => s.id !== sessionId);
       if (remaining.length === 0) {
         const fresh = createSessionSync();
         setActiveSessionId(fresh.id);
         return [fresh];
       }
-      return sortSessions(remaining);
+      return remaining;
     });
 
+    // Fix active session if we just deleted it
     setActiveSessionId((prevActiveId) => {
       if (prevActiveId !== sessionId) return prevActiveId;
-      const remaining = sortSessions(sessionsRef.current.filter((item) => item.id !== sessionId));
-      return remaining[0]?.id ?? null;
+      const remaining = sessionsRef.current.filter((s) => s.id !== sessionId);
+      if (remaining.length > 0) return remaining[0].id;
+      // Will be handled by setSessions creating a fresh one
+      return prevActiveId;
     });
   }, []);
 
   const selectSession = useCallback((sessionId: string) => {
-    if (!sessionsRef.current.some((session) => session.id === sessionId)) return;
-    setActiveSessionId(sessionId);
+    // Only select if session exists
+    if (sessionsRef.current.some((s) => s.id === sessionId)) {
+      setActiveSessionId(sessionId);
+    }
   }, []);
 
-  const activeSession = sessions.find((session) => session.id === activeSessionId) || null;
+  const activeSession = sessions.find((s) => s.id === activeSessionId) || null;
 
   return {
     sessions,
@@ -233,6 +277,7 @@ export function useChatHistory() {
     createSession,
     selectSession,
     updateSessionName,
+    updateSessionIcon,
     deleteSession,
     setActiveSessionId,
   };

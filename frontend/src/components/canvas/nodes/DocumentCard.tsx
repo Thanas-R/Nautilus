@@ -1,181 +1,270 @@
-import { memo, useState, useRef, useCallback } from "react";
+import { memo, useState, useRef, useCallback, useEffect, type CSSProperties } from "react";
 import { NodeProps } from "@xyflow/react";
-import { X, Edit2, Check } from "lucide-react";
+import { ChevronDown, ChevronUp } from "lucide-react";
 import { cn } from "@/lib/utils";
-import { motion, AnimatePresence } from "framer-motion";
 import { NodeHandles } from "./NodeHandles";
 import { MarkdownRenderer } from "../MarkdownRenderer";
+import { cardSkinClass } from "@/lib/cardStyles";
+import { cardTypographyVars, cardTextScaleVars, cardFontBoostVars } from "@/lib/cardFonts";
+import { CardImage } from "./CardImage";
+import { autoCardWidth, isLongContent, markdownPreview, withInlineImage } from "@/lib/cardText";
 
 export interface DocumentCardData {
   title: string;
   subtitle?: string;
+  /** Tiny branch label shown above the title on generated hierarchy cards. */
+  eyebrow?: string;
   content: string;
   bulletPoints?: string[];
-  color?: "green" | "blue" | "purple" | "orange" | "pink" | "mint" | "coral" | "yellow" | "gray";
+  /** Markdown shown while the card is collapsed. */
+  summary?: string;
+  color?: "green" | "blue" | "purple" | "orange" | "pink" | "mint" | "coral" | "yellow" | "red" | "gray";
+  icon?: string;
+  imageUrl?: string;
+  cardStyle?: string;
+  imageOnlyExpanded?: boolean;
+  /** Per-card Picture toggle. Independent of expand/collapse. */
+  imageHidden?: boolean;
+  /** Right-click "Expand card": full body, wider measure, image collage. */
+  expanded?: boolean;
+  /** Flowchart cards always show their full body and have no expand control. */
+  alwaysExpanded?: boolean;
+  width?: number;
+  headingFont?: string;
+  bodyFont?: string;
+  /** Per-card text scale; falls back to the Settings value. */
+  textScale?: number;
+  /** Legacy single card font. */
+  cardFont?: string;
   onUpdate?: (data: Partial<DocumentCardData>) => void;
   onDelete?: () => void;
 }
 
-function DocumentCardComponent({ data, selected }: NodeProps) {
-  const cardData = data as unknown as DocumentCardData;
-  const [isEditing, setIsEditing] = useState(false);
-  const [editTitle, setEditTitle] = useState(cardData.title || "");
-  const [editContent, setEditContent] = useState(cardData.content || "");
+const ACCENT: Record<string, string> = {
+  green: "var(--topic-green)",
+  blue: "var(--topic-blue)",
+  purple: "var(--topic-purple)",
+  orange: "var(--topic-orange)",
+  pink: "var(--topic-pink)",
+  mint: "var(--topic-mint)",
+  coral: "var(--topic-coral)",
+  yellow: "var(--topic-yellow)",
+  red: "var(--topic-red)",
+  gray: "var(--topic-gray)",
+};
 
-  // Resize state
-  const [size, setSize] = useState({ width: 340, height: "auto" as number | "auto" });
-  const resizeRef = useRef<HTMLDivElement>(null);
+/**
+ * The long-form, paper-like card. It is the default first card on a Converge
+ * board and the root of a tree-style flowchart. Markdown accents default to the
+ * topic green (#30A65B) because a document's emphasis should read as ink, not
+ * as a link-blue.
+ */
+function DocumentCardComponent({ data, selected }: NodeProps) {
+  const card = data as unknown as DocumentCardData;
+  const color = card.color || "green";
+  const long = isLongContent(card.content);
+  const typographyVars = cardTypographyVars(card.headingFont || card.cardFont, card.bodyFont);
+  const textScaleVars = cardTextScaleVars(card.textScale);
+  const fontBoostVars = cardFontBoostVars(card.headingFont || card.cardFont, card.bodyFont);
+  const headingStyle = { fontFamily: "var(--card-heading-font)" };
+  const bodyStyle = { fontFamily: "var(--card-body-font)" };
+  const accent = ACCENT[color] || ACCENT.green;
+  const expanded = card.alwaysExpanded ? true : (card.expanded ?? !long);
+
+  const [editing, setEditing] = useState<"title" | "content" | null>(null);
+  const [draftTitle, setDraftTitle] = useState(card.title || "");
+  const [draftContent, setDraftContent] = useState(card.content || "");
+  const [width, setWidth] = useState(() => Math.max(240, Math.min(980, card.width || 460)));
+
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
   const isResizing = useRef(false);
 
-  const handleSave = useCallback(() => {
-    cardData.onUpdate?.({
-      title: editTitle,
-      content: editContent,
-    });
-    setIsEditing(false);
-  }, [editTitle, editContent, cardData]);
+  useEffect(() => {
+    setDraftTitle(card.title || "");
+    setDraftContent(card.content || "");
+  }, [card.title, card.content]);
 
-  const handleCancel = useCallback(() => {
-    setEditTitle(cardData.title || "");
-    setEditContent(cardData.content || "");
-    setIsEditing(false);
-  }, [cardData]);
+  // Dense documents get a wider measure before they grow taller.
+  useEffect(() => {
+    if (!expanded) return;
+    const target = autoCardWidth(card.title, card.content, 460, 880);
+    setWidth((current) => Math.max(current, target));
+  }, [expanded, card.title, card.content]);
 
-  const handleResizeStart = useCallback((e: React.MouseEvent) => {
+  useEffect(() => {
+    const node = textareaRef.current;
+    if (!node) return;
+    node.style.height = "auto";
+    node.style.height = `${Math.max(node.scrollHeight, 120)}px`;
+  }, [draftContent, editing]);
+
+  const save = useCallback(() => {
+    if (!editing) return;
+    if (editing === "title") {
+      const title = draftTitle.trim();
+      if (title && title !== card.title) card.onUpdate?.({ title });
+    } else if (draftContent !== card.content) {
+      card.onUpdate?.({ content: draftContent });
+    }
+    setEditing(null);
+  }, [editing, draftTitle, draftContent, card]);
+
+  const cancel = useCallback(() => {
+    setDraftTitle(card.title || "");
+    setDraftContent(card.content || "");
+    setEditing(null);
+  }, [card.title, card.content]);
+
+  const handleKeyDown = (e: React.KeyboardEvent) => {
+    if (e.key === "Escape") { e.preventDefault(); cancel(); return; }
+    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+      e.preventDefault();
+      save();
+    }
+  };
+
+  const handleResizeStart = useCallback((e: React.PointerEvent) => {
     e.preventDefault();
     e.stopPropagation();
     isResizing.current = true;
     const startX = e.clientX;
-    const startY = e.clientY;
-    const startWidth = size.width;
-    const startHeight = typeof size.height === "number" ? size.height : resizeRef.current?.offsetHeight || 200;
-
-    const handleMouseMove = (moveEvent: MouseEvent) => {
+    const startWidth = width;
+    let latest = width;
+    const handleMove = (move: PointerEvent) => {
       if (!isResizing.current) return;
-      const deltaX = moveEvent.clientX - startX;
-      const deltaY = moveEvent.clientY - startY;
-      const newWidth = Math.max(260, Math.min(550, startWidth + deltaX));
-      const newHeight = Math.max(120, startHeight + deltaY);
-      setSize({ width: newWidth, height: newHeight });
+      latest = Math.max(220, Math.min(1000, startWidth + (move.clientX - startX)));
+      setWidth(latest);
     };
-
-    const handleMouseUp = () => {
+    const handleUp = () => {
       isResizing.current = false;
-      document.removeEventListener("mousemove", handleMouseMove);
-      document.removeEventListener("mouseup", handleMouseUp);
+      document.removeEventListener("pointermove", handleMove);
+      document.removeEventListener("pointerup", handleUp);
+      if (latest !== card.width) card.onUpdate?.({ width: latest });
     };
+    document.addEventListener("pointermove", handleMove);
+    document.addEventListener("pointerup", handleUp);
+  }, [width, card]);
 
-    document.addEventListener("mousemove", handleMouseMove);
-    document.addEventListener("mouseup", handleMouseUp);
-  }, [size]);
+  const summary = card.summary?.trim()
+    || (card.bulletPoints?.length ? card.bulletPoints.map((point) => `- ${point}`).join("\n") : "")
+    || markdownPreview(card.content);
+  const showImage = !!card.imageUrl && !card.imageHidden;
+  const collage = expanded && showImage && !card.alwaysExpanded && (card.content || "").length <= 120;
+  const toggleExpanded = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    card.onUpdate?.({ expanded: !expanded });
+  };
+
+  const body = long && !expanded ? (
+    <MarkdownRenderer
+      content={withInlineImage(summary, showImage ? card.imageUrl : undefined, card.title)}
+      className="text-[length:calc(13px*var(--card-text-scale,1)*var(--card-body-boost,1))]"
+    />
+  ) : (
+    <MarkdownRenderer
+      content={collage ? card.content : withInlineImage(card.content, showImage ? card.imageUrl : undefined, card.title)}
+      className="text-[length:calc(14px*var(--card-text-scale,1)*var(--card-body-boost,1))]"
+    />
+  );
 
   return (
     <div
-      ref={resizeRef}
       className={cn(
-        "relative overflow-visible transition-all duration-200 group",
-        "bg-card border border-border/60",
-        selected && "ring-2 ring-accent ring-offset-2 ring-offset-background"
+        "document-accent drag-handle group relative cursor-grab select-none overflow-visible rounded-[var(--node-radius)] border border-border/70 active:cursor-grabbing",
+        cardSkinClass(card.cardStyle),
+        "shadow-[0_1px_2px_hsl(var(--foreground)/0.04)] transition-shadow",
+        selected && "card-selected",
       )}
-      style={{
-        width: size.width,
-        minHeight: typeof size.height === "number" ? size.height : undefined,
-        borderRadius: "var(--node-radius)",
-      }}
+      style={{ width, ...typographyVars, ...bodyStyle, ...textScaleVars, ...fontBoostVars, "--card-accent": accent } as CSSProperties}
     >
-      {/* 4-sided handles - visible on hover */}
       <NodeHandles />
 
-      <div className="p-4">
-        {/* Header with title and actions - title expands fully */}
-        <div className="flex items-start justify-between gap-3 mb-3">
-          {isEditing ? (
-            <input
-              type="text"
-              value={editTitle}
-              onChange={(e) => setEditTitle(e.target.value)}
-              className="flex-1 bg-transparent border-b border-border focus:border-accent outline-none text-base font-semibold"
-              placeholder="Title"
-              onClick={(e) => e.stopPropagation()}
-            />
-          ) : (
-            <h3 className="flex-1 font-semibold text-foreground text-base leading-snug">
-              {cardData.title || "Untitled"}
-            </h3>
+      <div className="drag-handle relative px-5 pb-2 pt-4">
+        <div className="min-w-0 flex-1">
+          {card.eyebrow && (
+            <p className="mb-1 truncate text-[9px] font-semibold uppercase tracking-[0.16em] text-muted-foreground/75">
+              {card.eyebrow}
+            </p>
           )}
-
-          {/* Action buttons - visible on hover */}
-          <div className="flex items-center gap-0.5 shrink-0 opacity-0 group-hover:opacity-100 transition-opacity">
-            {isEditing ? (
-              <>
-                <button
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    handleCancel();
-                  }}
-                  className="p-1.5 rounded-md hover:bg-muted/50 transition-colors text-muted-foreground"
-                >
-                  <X className="w-3.5 h-3.5" />
-                </button>
-                <button
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    handleSave();
-                  }}
-                  className="p-1.5 rounded-md hover:bg-muted/50 transition-colors text-topic-green"
-                >
-                  <Check className="w-3.5 h-3.5" />
-                </button>
-              </>
-            ) : (
-              <>
-                <button
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setIsEditing(true);
-                  }}
-                  className="p-1.5 rounded-md hover:bg-muted/50 transition-colors text-muted-foreground"
-                >
-                  <Edit2 className="w-3.5 h-3.5" />
-                </button>
-                {cardData.onDelete && (
-                  <button
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      cardData.onDelete?.();
-                    }}
-                    className="p-1.5 rounded-md hover:bg-destructive/10 transition-colors text-muted-foreground hover:text-destructive"
-                  >
-                    <X className="w-3.5 h-3.5" />
-                  </button>
-                )}
-              </>
-            )}
-          </div>
-        </div>
-
-        {/* Content with inline highlights */}
-        <div className="max-h-[280px] overflow-y-auto scrollbar-thin scrollbar-thumb-muted-foreground/15 scrollbar-track-transparent">
-          {isEditing ? (
-            <textarea
-              value={editContent}
-              onChange={(e) => setEditContent(e.target.value)}
-              className="w-full bg-muted/30 rounded-md p-2 text-sm resize-none border-none outline-none min-h-[120px]"
-              placeholder="Write Markdown with headings, lists, images, and more..."
-              rows={6}
-              onClick={(e) => e.stopPropagation()}
+          {editing === "title" ? (
+            <input
+              value={draftTitle}
+              onChange={(e) => setDraftTitle(e.target.value)}
+              onKeyDown={handleKeyDown}
+              onBlur={save}
+              autoFocus
+              spellCheck={false}
+              className="nodrag nopan -mx-1 w-full select-text rounded-sm bg-foreground/[0.04] px-1 text-[length:calc(24px*var(--card-text-scale,1)*var(--card-heading-boost,1))] font-semibold leading-tight text-foreground outline-none ring-1 ring-foreground/15"
+              style={headingStyle}
             />
           ) : (
-            <MarkdownRenderer content={cardData.content || ""} className="text-sm" />
+            <h2
+              onDoubleClick={(e) => { e.stopPropagation(); setEditing("title"); }}
+              className="cursor-text select-none break-words text-[length:calc(24px*var(--card-text-scale,1)*var(--card-heading-boost,1))] font-semibold leading-[1.12] tracking-[-0.025em] text-foreground [overflow-wrap:anywhere]"
+              style={headingStyle}
+            >
+              {card.title || "Untitled"}
+            </h2>
+          )}
+          {card.subtitle && (
+            <p className="mt-1.5 select-none text-[11px] uppercase tracking-[0.14em] text-muted-foreground/80">{card.subtitle}</p>
           )}
         </div>
       </div>
 
-      {/* Resize handle - nodrag to prevent card movement */}
-      <div
-        className="nodrag resize-handle bottom-0 right-0"
-        onMouseDown={handleResizeStart}
-      />
+      <div className="relative px-5 pb-4 pt-1">
+        {editing === "content" ? (
+          <>
+            <textarea
+              ref={textareaRef}
+              value={draftContent}
+              onChange={(e) => setDraftContent(e.target.value)}
+              onKeyDown={handleKeyDown}
+              onBlur={save}
+              autoFocus
+              className="nodrag nopan nowheel no-scrollbar w-full resize-none select-text rounded-md border border-border/70 bg-muted/20 p-2.5 font-mono text-[length:calc(12.5px*var(--card-text-scale,1)*var(--card-body-boost,1))] leading-relaxed text-foreground outline-none focus:border-foreground/25"
+              placeholder="Write the card in markdown…"
+              style={bodyStyle}
+            />
+            <p className="mt-1 text-[10px] text-muted-foreground/70">
+              Enter saves · Shift+Enter adds a line · Esc discards
+            </p>
+          </>
+        ) : (
+          <div
+            onDoubleClick={(e) => {
+              if ((e.target as HTMLElement).closest("a, button, input, textarea")) return;
+              e.stopPropagation();
+              setEditing("content");
+            }}
+            className="cursor-text select-none text-[length:calc(14px*var(--card-text-scale,1)*var(--card-body-boost,1))] leading-[1.65] text-foreground/85"
+            style={bodyStyle}
+          >
+            {collage ? (
+              <div className="flex items-start gap-3">
+                <div className="min-w-0 flex-1">{body}</div>
+                <div className="w-[42%] shrink-0">
+                  <CardImage src={card.imageUrl} alt={card.title} limited />
+                </div>
+              </div>
+            ) : (
+              body
+            )}
+            {long && !card.alwaysExpanded && (
+              <button
+                type="button"
+                onClick={toggleExpanded}
+                className="nodrag mt-3 flex w-full items-center justify-center gap-1 rounded-full border border-border/70 bg-background/60 px-2.5 py-1 text-[10.5px] font-medium text-muted-foreground transition-colors hover:text-foreground"
+              >
+                {expanded ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
+                {expanded ? "Show less" : "Show more"}
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+
+      <div className="nodrag resize-handle bottom-0 right-0 z-20" onPointerDown={handleResizeStart} />
     </div>
   );
 }

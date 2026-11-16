@@ -1,6 +1,6 @@
 import { memo, useState, useRef, useCallback } from "react";
 import { NodeProps } from "@xyflow/react";
-import { X, Maximize2, Minimize2 } from "lucide-react";
+import { X } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { NodeHandles } from "./NodeHandles";
 
@@ -13,52 +13,56 @@ export interface ImageNodeData {
   onDelete?: () => void;
 }
 
+/** Starting width only - the height always comes from the file itself, so a
+    pasted picture keeps its own aspect ratio at every size. */
+const DEFAULT_WIDTH = 320;
+const INITIAL_MAX_WIDTH = 520;
+const MIN_WIDTH = 80;
+const MAX_WIDTH = 1600;
+
 function ImageNodeComponent({ data, selected }: NodeProps) {
   const imgData = data as unknown as ImageNodeData;
-  const [size, setSize] = useState({
-    width: imgData.naturalWidth ? Math.min(imgData.naturalWidth, 500) : 300,
-    height: imgData.naturalHeight
-      ? Math.min(imgData.naturalHeight, 500) *
-        (Math.min(imgData.naturalWidth || 300, 500) / (imgData.naturalWidth || 300))
-      : 200,
-  });
+  const [width, setWidth] = useState(() =>
+    Math.min(Math.max(imgData.naturalWidth || DEFAULT_WIDTH, MIN_WIDTH), INITIAL_MAX_WIDTH),
+  );
   const isResizing = useRef(false);
 
   const handleResizeStart = useCallback(
-    (e: React.MouseEvent) => {
+    (e: React.PointerEvent) => {
       e.preventDefault();
       e.stopPropagation();
       isResizing.current = true;
       const startX = e.clientX;
-      const startWidth = size.width;
-      const aspectRatio =
-        (imgData.naturalWidth || size.width) / (imgData.naturalHeight || size.height);
+      const startWidth = width;
 
-      const handleMouseMove = (moveEvent: MouseEvent) => {
+      const handlePointerMove = (moveEvent: PointerEvent) => {
         if (!isResizing.current) return;
-        const newWidth = Math.max(100, Math.min(1200, startWidth + (moveEvent.clientX - startX)));
-        setSize({ width: newWidth, height: newWidth / aspectRatio });
+        const next = Math.min(
+          MAX_WIDTH,
+          Math.max(MIN_WIDTH, startWidth + (moveEvent.clientX - startX)),
+        );
+        setWidth(next);
       };
 
-      const handleMouseUp = () => {
+      const handlePointerUp = () => {
         isResizing.current = false;
-        document.removeEventListener("mousemove", handleMouseMove);
-        document.removeEventListener("mouseup", handleMouseUp);
+        document.removeEventListener("pointermove", handlePointerMove);
+        document.removeEventListener("pointerup", handlePointerUp);
       };
 
-      document.addEventListener("mousemove", handleMouseMove);
-      document.addEventListener("mouseup", handleMouseUp);
+      document.addEventListener("pointermove", handlePointerMove);
+      document.addEventListener("pointerup", handlePointerUp);
     },
-    [size, imgData.naturalWidth, imgData.naturalHeight]
+    [width],
   );
 
   return (
     <div
       className={cn(
         "relative group border-2 border-border/40 rounded-xl overflow-visible bg-card/50 backdrop-blur-sm transition-all",
-        selected && "ring-2 ring-accent ring-offset-2 ring-offset-background"
+        selected && "ring-2 ring-foreground/25",
       )}
-      style={{ width: size.width }}
+      style={{ width }}
     >
       <NodeHandles />
 
@@ -66,8 +70,7 @@ function ImageNodeComponent({ data, selected }: NodeProps) {
         <img
           src={imgData.src}
           alt={imgData.alt || "Pasted image"}
-          className="w-full h-auto block"
-          style={{ width: size.width, height: size.height }}
+          className="block h-auto w-full"
           draggable={false}
         />
       </div>
@@ -87,8 +90,8 @@ function ImageNodeComponent({ data, selected }: NodeProps) {
 
       {/* Resize handle */}
       <div
-        className="nodrag resize-handle bottom-0 right-0"
-        onMouseDown={handleResizeStart}
+        className="nodrag resize-handle bottom-0 right-0 z-20"
+        onPointerDown={handleResizeStart}
       />
     </div>
   );

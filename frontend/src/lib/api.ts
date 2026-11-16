@@ -1,6 +1,6 @@
-// Client for the Nautilus Converge backend (FastAPI + PostgreSQL + Groq + sentence-transformers).
-// See backend/main.py — one endpoint generates a card, embeds it, and links it
-// against every previously stored card via weighted cosine similarity.
+// Client for the Nautilus backend (FastAPI + PostgreSQL + OpenRouter + sentence-transformers).
+// See backend/main.py - card generation with auto-linking, flowchart generation,
+// chat, manual-link inference and path explanations all live behind these calls.
 
 export interface Card {
   title: string;
@@ -22,6 +22,17 @@ export interface Card {
   constraints: string[];
   problemPatterns: string;
   formalStructure: string[];
+
+  /** Optional direct image link chosen by the model. */
+  imageUrl?: string;
+  /** Optional lucide icon name (see lib/cardIcons.tsx). */
+  icon?: string;
+  /** Optional topic colour chosen by the model. */
+  accent?: string;
+  /** Presentation hint: cover | split | stack | gallery. */
+  layout?: string;
+  /** Card skin: glass | plain | outline | quote | film | compact. */
+  cardStyle?: string;
 }
 
 export interface StoredCard {
@@ -35,16 +46,10 @@ export interface LinkRecord {
   card_b_id: number;
   similarity: number;
   field_scores: Record<string, number>;
-  // True when `similarity` fell within embedding.BOUNDARY_BAND of the link
-  // threshold - i.e. a pair the default weights were least confident
-  // about, and so the most useful to get a human rating on.
   is_boundary: boolean;
   top3_fields: string[];
   short_label: string;
   reason: string;
-  // Only present on responses from GET /links: `similarity` recomputed
-  // against the requesting user's personalized weights (or just equal to
-  // `similarity` if that user hasn't been calibrated yet).
   user_similarity?: number;
 }
 
@@ -53,8 +58,15 @@ export interface GenerateCardResponse {
   links: LinkRecord[];
 }
 
+/* --- Personalization -------------------------------------------------------
+   Every rating is stored with the field scores of the pair it judged. Once
+   enough new ratings accumulate, the backend refits the nine field weights with
+   non-negative least squares and blends them with the defaults. These calls
+   read and update that state for the current visitor. */
+
 export interface RatingResponse {
   message: string;
+  /** True when this rating pushed the visitor over the refit batch size. */
   refit_triggered: boolean;
   ratings_until_next_refit: number;
 }
@@ -69,9 +81,158 @@ export interface UserWeightsResponse {
 }
 
 export interface NautilusSettings {
-  // Ratings the visitor needs (since their last refit) before their
-  // personalized weights get recalculated. Adjustable from Settings, stored per visitor.
+  /** New ratings needed before the personalized weights are recalculated. */
   batch_size: number;
+}
+
+/** Last weights response, cached so the rating panel and settings have numbers
+ *  to show before the network call resolves. This is the only personalization
+ *  state kept in the browser; the server stays authoritative. */
+const WEIGHTS_CACHE_KEY = "nautilus-weights-cache";
+
+export function getCachedWeights(): UserWeightsResponse | null {
+  try {
+    const raw = localStorage.getItem(WEIGHTS_CACHE_KEY);
+    return raw ? (JSON.parse(raw) as UserWeightsResponse) : null;
+  } catch {
+    return null;
+  }
+}
+
+function cacheWeights(weights: UserWeightsResponse) {
+  try {
+    localStorage.setItem(WEIGHTS_CACHE_KEY, JSON.stringify(weights));
+  } catch {
+    // localStorage unavailable: the cache is best effort.
+  }
+}
+
+/** Unrated links the default weights are least sure about, nearest the link
+ *  threshold first. These are the most informative pairs to get a rating on. */
+export async function getRatingCandidates(limit = 8): Promise<LinkRecord[]> {
+  const res = await apiFetch(`/links/candidates?limit=${Math.max(1, Math.min(limit, 50))}`);
+  if (!res.ok) throw new ApiError(await parseErrorDetail(res), res.status);
+  return res.json();
+}
+
+/** Record how related the visitor found a link, 0 to 100. May trigger a refit. */
+export async function submitRating(lid: string, rating: number): Promise<RatingResponse> {
+  const res = await apiFetch("/rating", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ lid, rating: Math.max(0, Math.min(100, Math.round(rating))) }),
+  });
+  if (!res.ok) throw new ApiError(await parseErrorDetail(res), res.status);
+  return res.json();
+}
+
+export async function getUserWeights(): Promise<UserWeightsResponse> {
+  const res = await apiFetch("/weights");
+  if (!res.ok) throw new ApiError(await parseErrorDetail(res), res.status);
+  const data = (await res.json()) as UserWeightsResponse;
+  cacheWeights(data);
+  return data;
+}
+
+export async function getSettings(): Promise<NautilusSettings> {
+  const res = await apiFetch("/settings");
+  if (!res.ok) throw new ApiError(await parseErrorDetail(res), res.status);
+  return res.json();
+}
+
+export async function updateSettings(patch: Partial<NautilusSettings>): Promise<NautilusSettings> {
+  const res = await apiFetch("/settings", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(patch),
+  });
+  if (!res.ok) throw new ApiError(await parseErrorDetail(res), res.status);
+  return res.json();
+}
+
+export interface FlowchartNodeContext {
+  id: string;
+  type?: string;
+  data?: Record<string, unknown>;
+  position?: { x: number; y: number };
+  width?: number;
+  height?: number;
+}
+
+export interface FlowchartEdgeSpec {
+  source: string;
+  target: string;
+  label?: string;
+  explanation?: string;
+  confidence?: number;
+  sourceHandle?: string;
+  targetHandle?: string;
+}
+
+export interface FlowchartConnection {
+  newNodeId: string;
+  existingNodeId: string;
+  reason?: string;
+  explanation?: string;
+  confidence?: number;
+}
+
+export interface FlowchartGroup {
+  /** Human name for the cluster, e.g. "Planets". */
+  label: string;
+  /** Model node ids that belong to the cluster. */
+  nodeIds: string[];
+}
+
+export interface FlowchartNodeSpec {
+  id: string;
+  type?: string;
+  position?: { x: number; y: number };
+  data?: {
+    title?: string;
+    label?: string;
+    content?: string;
+    icon?: string;
+    imageUrl?: string;
+    imageQuery?: string;
+    [key: string]: unknown;
+  };
+  [key: string]: unknown;
+}
+
+export interface FlowchartResponse {
+  nodes?: FlowchartNodeSpec[];
+  edges?: FlowchartEdgeSpec[];
+  layoutDirection?: string;
+  layout?: "mindmap" | "linear" | "tree";
+  connections?: FlowchartConnection[];
+  /** Optional clusters the backend suggests wrapping in a group frame. */
+  groups?: FlowchartGroup[];
+  decision?: { structure: "sequential" | "branching" | "cyclical"; confidence: number };
+  // action: "chat"
+  response?: string;
+  // action: "kanban"
+  tasks?: Array<{ title: string; description?: string; priority?: string }>;
+  error?: string;
+}
+
+export interface PathExplanation {
+  summary: string;
+  conclusion: string;
+  citations: { id: string; snippet: string }[];
+  confidence: number;
+}
+
+export interface LinkSuggestion {
+  label: string;
+  explanation: string;
+  confidence: number;
+}
+
+export interface InferLinkResponse {
+  suggestions: LinkSuggestion[];
+  sourceQuote?: string;
+  targetQuote?: string;
 }
 
 // Each browser is one anonymous "visitor": a random UUID created on first load and kept in
@@ -83,7 +244,6 @@ let memoryVisitorId: string | null = null;
 
 function newUuid(): string {
   if (typeof crypto.randomUUID === "function") return crypto.randomUUID();
-  // crypto.randomUUID only exists in secure contexts (https / localhost); build a v4 UUID by hand otherwise.
   const b = crypto.getRandomValues(new Uint8Array(16));
   b[6] = (b[6] & 0x0f) | 0x40;
   b[8] = (b[8] & 0x3f) | 0x80;
@@ -111,32 +271,11 @@ export function getVisitorId(): string {
   return memoryVisitorId;
 }
 
-const API_BASE_URL = (import.meta.env.VITE_API_URL as string | undefined) || "http://localhost:8000";
-
-const WEIGHTS_CACHE_KEY = "nautilus-weights-cache";
-
-/** Last personalized weights.json fetched from the backend, cached
- * client-side so Settings/the rating panel have something to show
- * immediately on load instead of a blank state while the network request
- * is in flight. This is the only thing Nautilus persists in the browser
- * for personalization - no username, no auth, just the weights. */
-export function getCachedWeights(): UserWeightsResponse | null {
-  try {
-    const raw = localStorage.getItem(WEIGHTS_CACHE_KEY);
-    return raw ? JSON.parse(raw) : null;
-  } catch {
-    return null;
-  }
-}
-
-function cacheWeights(weights: UserWeightsResponse) {
-  try {
-    localStorage.setItem(WEIGHTS_CACHE_KEY, JSON.stringify(weights));
-  } catch {
-    // localStorage unavailable (private browsing, etc.) - cache is
-    // best-effort, not worth surfacing to the user.
-  }
-}
+const API_BASE_URL =
+  (import.meta.env.VITE_API_URL as string | undefined) ??
+  // One container serves the SPA and the API together, so production uses the
+  // same origin (and an empty prefix). Local dev still talks to uvicorn.
+  (import.meta.env.DEV ? "http://localhost:8000" : "");
 
 class ApiError extends Error {
   status: number;
@@ -154,23 +293,141 @@ async function parseErrorDetail(res: Response): Promise<string> {
   } catch {
     // response wasn't JSON - fall through to generic message
   }
+  if (res.status === 429) {
+    return "The AI model is rate-limited right now. Your text is safe - wait a few seconds and try again.";
+  }
+  if (res.status >= 500) {
+    return "The backend hiccupped while answering. Your board is safe - try again.";
+  }
   return `Request failed with status ${res.status}`;
 }
 
-/** fetch() that always identifies the visitor. */
-function apiFetch(path: string, init: RequestInit = {}): Promise<Response> {
+/* Requests that are already in flight are shared. Double-clicking Generate, or
+   a slow render firing twice, no longer sends two model calls for one prompt. */
+const inflight = new Map<string, Promise<unknown>>();
+
+function dedupe<T>(key: string, run: () => Promise<T>): Promise<T> {
+  const existing = inflight.get(key);
+  if (existing) return existing as Promise<T>;
+  const promise = run().finally(() => inflight.delete(key));
+  inflight.set(key, promise);
+  return promise;
+}
+
+/** fetch() that always identifies the visitor.
+ *
+ * Every request has a deadline, and transient transport failures are retried
+ * once. Without this a stalled connection left "Generate" spinning forever,
+ * and a single dropped packet looked like a permanent failure. Generation calls
+ * opt into a long deadline and no retry: retrying a paid model call would
+ * produce two cards.
+ */
+type FetchOptions = {
+  /** Abort the request after this many milliseconds. */
+  timeoutMs?: number;
+  /** Extra attempts after a network error or a 502/503/504. */
+  retries?: number;
+};
+
+const DEFAULT_TIMEOUT_MS = 25_000;
+const LONG_TIMEOUT_MS = 150_000;
+
+function isRetryableStatus(status: number) {
+  return status === 502 || status === 503 || status === 504;
+}
+
+async function apiFetch(path: string, init: RequestInit = {}, options: FetchOptions = {}): Promise<Response> {
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const retries = options.retries ?? 1;
   const headers = new Headers(init.headers);
   headers.set("X-Visitor-Id", getVisitorId());
-  return fetch(`${API_BASE_URL}${path}`, { ...init, headers });
+
+  let lastError: unknown = null;
+  for (let attempt = 0; attempt <= retries; attempt += 1) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const response = await fetch(`${API_BASE_URL}${path}`, {
+        ...init,
+        headers,
+        signal: controller.signal,
+      });
+      if (isRetryableStatus(response.status) && attempt < retries) {
+        lastError = new ApiError(`Backend unavailable (${response.status})`, response.status);
+        await new Promise((resolve) => setTimeout(resolve, 400 * (attempt + 1)));
+        continue;
+      }
+      return response;
+    } catch (error) {
+      lastError = error;
+      const aborted = error instanceof DOMException && error.name === "AbortError";
+      if (aborted) {
+        throw new ApiError(
+          "The backend took too long to answer. Check that it is running, then try again.",
+          0,
+        );
+      }
+      if (attempt < retries) {
+        await new Promise((resolve) => setTimeout(resolve, 400 * (attempt + 1)));
+        continue;
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  if (lastError) console.warn("API request failed:", lastError);
+  throw new ApiError("Could not reach the backend. Is it running?", 0);
 }
 
 /** Generate a new knowledge card from a prompt, and auto-link it against every existing card. */
-export async function generateCard(prompt: string): Promise<GenerateCardResponse> {
-  const res = await apiFetch("/generate-card", {
+export function generateCard(prompt: string, thinking = false): Promise<GenerateCardResponse> {
+  return dedupe(`card:${thinking ? "deep:" : ""}${prompt.trim().toLowerCase()}`, async () => {
+    const res = await apiFetch("/generate-card", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ prompt, thinking }),
+    }, { timeoutMs: LONG_TIMEOUT_MS, retries: 0 });
+    if (!res.ok) throw new ApiError(await parseErrorDetail(res), res.status);
+    return res.json();
+  });
+}
+
+/** Generate a multi-node flowchart (or a chat reply / kanban tasks, per action). */
+export function generateFlowchart(
+  prompt: string,
+  layoutDirection: string = "TB",
+  existingNodes: FlowchartNodeContext[] = [],
+  thinking = false,
+): Promise<FlowchartResponse> {
+  return dedupe(`flow:${thinking ? "deep:" : ""}${layoutDirection}:${existingNodes.length}:${prompt.trim().toLowerCase()}`, async () => {
+    const res = await apiFetch("/generate-flowchart", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ prompt, action: "flowchart", layoutDirection, existingNodes, thinking }),
+    }, { timeoutMs: LONG_TIMEOUT_MS, retries: 0 });
+    if (!res.ok) throw new ApiError(await parseErrorDetail(res), res.status);
+    return res.json();
+  });
+}
+
+/** Explain the narrative that connects a chain of selected nodes. */
+export async function explainPath(path: { id: string; title: string }[]): Promise<PathExplanation> {
+  const res = await apiFetch("/explain-path", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ prompt }),
-  });
+    body: JSON.stringify({ path }),
+  }, { timeoutMs: LONG_TIMEOUT_MS, retries: 0 });
+  if (!res.ok) throw new ApiError(await parseErrorDetail(res), res.status);
+  return res.json();
+}
+
+/** Suggest relationship labels for a manually drawn link between two nodes. */
+export async function inferLink(sourceTitle: string, targetTitle: string): Promise<InferLinkResponse> {
+  const res = await apiFetch("/infer-link", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ sourceTitle, targetTitle }),
+  }, { timeoutMs: LONG_TIMEOUT_MS, retries: 0 });
   if (!res.ok) throw new ApiError(await parseErrorDetail(res), res.status);
   return res.json();
 }
@@ -183,59 +440,62 @@ export async function deleteCard(cardId: number): Promise<void> {
   }
 }
 
+/** Every Converge card stored for this visitor, across all boards. */
+export async function listCards(): Promise<StoredCard[]> {
+  const res = await apiFetch("/cards");
+  if (!res.ok) throw new ApiError(await parseErrorDetail(res), res.status);
+  return res.json();
+}
+
 /** Wipes cards, links, and ratings server-side. Personalized weights and settings are preserved. */
 export async function clearCanvasData(): Promise<void> {
   const res = await apiFetch("/canvas", { method: "DELETE" });
   if (!res.ok) throw new ApiError(await parseErrorDetail(res), res.status);
 }
 
-export async function getAllCards(): Promise<StoredCard[]> {
-  const res = await apiFetch("/cards");
+/* --- Boards ----------------------------------------------------------------
+   One board is one canvas: name/icon plus React Flow nodes and edges. The
+   browser keeps a localStorage copy for instant loads; these calls mirror it
+   into the database so it survives a cleared cache or another device. */
+
+export interface BoardMeta {
+  id: string;
+  name: string;
+  icon: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface BoardData {
+  nodes: unknown[];
+  edges: unknown[];
+}
+
+export interface BoardRecord extends BoardMeta {
+  data: Partial<BoardData>;
+}
+
+export interface BoardPatch {
+  name?: string;
+  icon?: string;
+  data?: BoardData;
+}
+
+export async function listBoards(): Promise<BoardMeta[]> {
+  const res = await apiFetch("/boards");
   if (!res.ok) throw new ApiError(await parseErrorDetail(res), res.status);
   return res.json();
 }
 
-/** All links, with `user_similarity` scored against the visitor's personalized weights (falls back to the global score if they don't have any yet). */
-export async function getAllLinks(): Promise<LinkRecord[]> {
-  const res = await apiFetch("/links");
+export async function getBoard(boardId: string): Promise<BoardRecord> {
+  const res = await apiFetch(`/boards/${encodeURIComponent(boardId)}`);
   if (!res.ok) throw new ApiError(await parseErrorDetail(res), res.status);
   return res.json();
 }
 
-/** Links the visitor hasn't rated yet, closest to the link threshold first - the most useful ones for them to rate next. */
-export async function getRatingCandidates(limit = 8): Promise<LinkRecord[]> {
-  const res = await apiFetch(`/links/candidates?limit=${limit}`);
-  if (!res.ok) throw new ApiError(await parseErrorDetail(res), res.status);
-  return res.json();
-}
-
-/** Record how related the visitor found a link, 0-100. May trigger a background weight refit once enough ratings have accumulated. */
-export async function submitRating(lid: string, rating: number): Promise<RatingResponse> {
-  const res = await apiFetch("/rating", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ lid, rating }),
-  });
-  if (!res.ok) throw new ApiError(await parseErrorDetail(res), res.status);
-  return res.json();
-}
-
-export async function getUserWeights(): Promise<UserWeightsResponse> {
-  const res = await apiFetch("/weights");
-  if (!res.ok) throw new ApiError(await parseErrorDetail(res), res.status);
-  const data = await res.json();
-  cacheWeights(data);
-  return data;
-}
-
-export async function getSettings(): Promise<NautilusSettings> {
-  const res = await apiFetch("/settings");
-  if (!res.ok) throw new ApiError(await parseErrorDetail(res), res.status);
-  return res.json();
-}
-
-export async function updateSettings(patch: Partial<NautilusSettings>): Promise<NautilusSettings> {
-  const res = await apiFetch("/settings", {
+/** Create or patch a board. Omitted fields keep their stored value. */
+export async function saveBoard(boardId: string, patch: BoardPatch): Promise<BoardMeta> {
+  const res = await apiFetch(`/boards/${encodeURIComponent(boardId)}`, {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(patch),
@@ -244,13 +504,10 @@ export async function updateSettings(patch: Partial<NautilusSettings>): Promise<
   return res.json();
 }
 
-/** Quick reachability check - used to surface a friendly error if the backend isn't running. */
-export async function pingBackend(): Promise<boolean> {
-  try {
-    const res = await fetch(`${API_BASE_URL}/ping`);
-    return res.ok;
-  } catch {
-    return false;
+export async function deleteBoard(boardId: string): Promise<void> {
+  const res = await apiFetch(`/boards/${encodeURIComponent(boardId)}`, { method: "DELETE" });
+  if (!res.ok && res.status !== 404) {
+    throw new ApiError(await parseErrorDetail(res), res.status);
   }
 }
 
