@@ -135,7 +135,8 @@ app = FastAPI(lifespan=lifespan)
 _origins = os.getenv("CORS_ORIGINS", "http://localhost:8080,http://localhost:5173,http://127.0.0.1:8080,http://127.0.0.1:5173")
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[o.strip() for o in _origins.split(",") if o.strip()],
+    # Browsers never send a trailing slash in Origin, so normalize it away.
+    allow_origins=[o.strip().rstrip("/") for o in _origins.split(",") if o.strip()],
     # Vite sometimes picks another local port. Any localhost origin is fine in
     # development; production is same-origin, so this never widens the hosted app.
     allow_origin_regex=r"http://(localhost|127\.0\.0\.1)(:\d+)?",

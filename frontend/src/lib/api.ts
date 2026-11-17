@@ -271,11 +271,15 @@ export function getVisitorId(): string {
   return memoryVisitorId;
 }
 
-const API_BASE_URL =
+const RAW_API_BASE_URL =
   (import.meta.env.VITE_API_URL as string | undefined) ??
   // One container serves the SPA and the API together, so production uses the
   // same origin (and an empty prefix). Local dev still talks to uvicorn.
   (import.meta.env.DEV ? "http://localhost:8000" : "");
+
+// Requests append paths that already start with "/", so a trailing slash in
+// VITE_API_URL would produce "//generate-card" and a 404.
+const API_BASE_URL = RAW_API_BASE_URL.replace(/\/+$/, "");
 
 class ApiError extends Error {
   status: number;
