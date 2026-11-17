@@ -1,9 +1,11 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { motion, AnimatePresence } from "framer-motion";
-import { Plus, Settings, Command, X, PanelLeft, Pencil, Check, Search } from "lucide-react";
+import { Plus, Settings, Command, Star, X, PanelLeft, Pencil, Check, Search, MessageSquare, Download } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { storageKey } from "@/lib/storage";
 import { ChatSession } from "@/hooks/useChatHistory";
 import { useIsMobile } from "@/hooks/use-mobile";
+import { iconForTitle, resolveCardIcon } from "@/lib/cardIcons";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -25,7 +27,35 @@ interface LeftSidebarProps {
   onDeleteSession?: (id: string) => void;
   onRenameSession?: (id: string, name: string) => void;
   onOpenSettings: () => void;
+  onOpenRatings: () => void;
   onOpenCommandPalette: () => void;
+  /** Canvases with a generation still running in the background. */
+  generatingCanvasIds?: string[];
+}
+
+/** Searchable text for one canvas: its name plus the titles and labels stored
+ *  in the local copy. Reading from localStorage keeps search instant and works
+ *  before the remote board list has answered. */
+function canvasSearchText(session: ChatSession): string {
+  const parts = [session.name, session.icon];
+  const canvasId = session.canvas_id || session.id;
+  for (const kind of ["canvas-nodes", "canvas-edges"]) {
+    try {
+      const raw = localStorage.getItem(storageKey(`${kind}-${canvasId}`));
+      if (!raw) continue;
+      const parsed = JSON.parse(raw);
+      if (!Array.isArray(parsed)) continue;
+      for (const entry of parsed.slice(0, 60)) {
+        const data = entry?.data ?? entry;
+        if (typeof data?.title === "string") parts.push(data.title);
+        if (typeof data?.label === "string") parts.push(data.label);
+        if (typeof data?.content === "string") parts.push(data.content.slice(0, 400));
+      }
+    } catch {
+      // A malformed local copy should not break the sidebar.
+    }
+  }
+  return parts.join(" ").toLowerCase();
 }
 
 export function LeftSidebar({
@@ -38,13 +68,23 @@ export function LeftSidebar({
   onDeleteSession,
   onRenameSession,
   onOpenSettings,
+  onOpenRatings,
   onOpenCommandPalette,
+  generatingCanvasIds = [],
 }: LeftSidebarProps) {
   const isMobile = useIsMobile();
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState("");
   const [deleteConfirmId, setDeleteConfirmId] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
+
+  // Built once per session list so typing filters instantly instead of
+  // re-reading every board for every keystroke.
+  const searchIndex = useMemo(() => {
+    const index = new Map<string, string>();
+    for (const session of sessions) index.set(session.id, canvasSearchText(session));
+    return index;
+  }, [sessions]);
 
   const formatDate = (dateStr: string) => {
     const d = new Date(dateStr);
@@ -70,12 +110,17 @@ export function LeftSidebar({
     setRenameValue("");
   };
 
-  const filteredSessions = sessions.filter((session) =>
-    session.name.toLowerCase().includes(searchQuery.toLowerCase())
-  );
+  const filteredSessions = useMemo(() => {
+    const terms = searchQuery.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    if (terms.length === 0) return sessions;
+    return sessions.filter((session) => {
+      const haystack = searchIndex.get(session.id) ?? session.name.toLowerCase();
+      return terms.every((term) => haystack.includes(term));
+    });
+  }, [sessions, searchQuery, searchIndex]);
 
   const deleteSessionName = deleteConfirmId
-    ? sessions.find((session) => session.id === deleteConfirmId)?.name || "this canvas"
+    ? sessions.find((s) => s.id === deleteConfirmId)?.name || "this canvas"
     : "";
 
   const handleSelectAndClose = (id: string) => {
@@ -83,12 +128,22 @@ export function LeftSidebar({
     if (isMobile) onToggle();
   };
 
+  const downloadSession = (session: ChatSession) => {
+    if (session.id !== activeSessionId) onSelectSession(session.id);
+    // Name the board whose PNG we want. The canvas queues the export and runs
+    // it once that board has actually finished loading, so the picture is never
+    // of the previous board.
+    window.dispatchEvent(
+      new CustomEvent("nautilus:export-png", { detail: { canvasId: session.canvas_id } }),
+    );
+  };
+
   const sidebarContent = (
     <>
-      <div className="p-3 border-b border-border/30">
+      {/* Header */}
+      <div className="px-3 pb-2 pt-4">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2">
-            <i className="bx bx-shell text-lg text-accent"></i>
             <span className="brand-nautilus leading-none">Nautilus</span>
           </div>
           <div className="flex items-center gap-1">
@@ -111,136 +166,152 @@ export function LeftSidebar({
         </div>
       </div>
 
+      {/* Search */}
       <div className="px-3 py-2">
-        <div className="flex items-center gap-2 px-2.5 py-2 md:py-1.5 rounded-lg bg-muted/40 border border-border/30">
+        <div className="flex items-center gap-2 px-2.5 py-2 md:py-1.5 rounded-lg bg-muted/40 border border-border/30 focus-within:border-foreground/20">
           <Search className="w-3.5 h-3.5 text-muted-foreground flex-shrink-0" />
           <input
+            type="search"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
+            onKeyDown={(e) => { if (e.key === "Escape") setSearchQuery(""); }}
             placeholder="Search canvases…"
-            className="flex-1 bg-transparent text-xs outline-none placeholder:text-muted-foreground/60"
+            aria-label="Search canvases"
+            enterKeyHint="search"
+            className="flex-1 bg-transparent text-xs outline-none placeholder:text-muted-foreground/60 [&::-webkit-search-cancel-button]:hidden"
           />
+          {searchQuery && (
+            <button
+              onClick={() => setSearchQuery("")}
+              aria-label="Clear canvas search"
+              className="flex h-4 w-4 flex-shrink-0 items-center justify-center rounded text-muted-foreground/70 transition-colors hover:text-foreground"
+            >
+              <X className="h-3 w-3" />
+            </button>
+          )}
         </div>
       </div>
 
-      <div className="flex-1 overflow-y-auto px-2 py-1">
-        <div className="space-y-1">
+      {/* Session History. The list scrolls but never draws a scrollbar: a
+          visible track here showed up in every screenshot of the board. */}
+      <div className="no-scrollbar flex-1 overflow-y-auto px-2 py-1">
+        <div className="space-y-0.5">
           {filteredSessions.length === 0 ? (
             <p className="text-center text-muted-foreground text-xs py-6">
-              {searchQuery ? "No matches" : "No canvases yet"}
+              {searchQuery.trim() ? `No canvases match "${searchQuery.trim()}"` : "No canvases yet"}
             </p>
           ) : (
             filteredSessions.map((session) => {
-              const isActive = activeSessionId === session.id;
-
+              const SessionIcon =
+                resolveCardIcon(session.icon) ??
+                resolveCardIcon(iconForTitle(session.name) ?? undefined) ??
+                MessageSquare;
+              const isGeneratingHere = !!session.canvas_id && generatingCanvasIds.includes(session.canvas_id);
               return (
                 <div key={session.id} className="relative group">
                   {renamingId === session.id ? (
-                    <div className="flex items-center gap-1 p-1.5">
-                      <input
-                        autoFocus
-                        value={renameValue}
-                        onChange={(e) => setRenameValue(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === "Enter") commitRename();
-                          if (e.key === "Escape") {
-                            setRenamingId(null);
-                            setRenameValue("");
-                          }
-                        }}
-                        onBlur={commitRename}
-                        className="flex-1 px-2 py-1 text-xs bg-muted/60 rounded-lg border border-border/50 outline-none focus:ring-1 focus:ring-accent/40"
-                      />
-                      <button onClick={commitRename} className="p-1 rounded hover:bg-muted">
-                        <Check className="w-3 h-3 text-foreground" />
-                      </button>
-                    </div>
-                  ) : (
-                    <button
-                      onClick={() => handleSelectAndClose(session.id)}
-                      className={cn(
-                        "w-full flex items-center gap-2 rounded-lg text-left transition-all pr-14 border-l-2 pl-3 py-2.5 md:py-2",
-                        isActive
-                          ? "border-primary bg-primary/5"
-                          : "border-transparent hover:bg-muted/35"
-                      )}
-                      aria-current={isActive ? "page" : undefined}
-                    >
-                      <i
-                        className={cn(
-                          "bx text-base flex-shrink-0",
-                          session.icon,
-                          isActive ? "text-foreground" : "text-muted-foreground/55"
-                        )}
-                      ></i>
-                      <div className="flex-1 min-w-0">
-                        <p
-                          className={cn(
-                            "text-xs truncate transition-colors",
-                            isActive ? "text-foreground font-semibold" : "text-muted-foreground/70"
-                          )}
-                        >
-                          {session.name}
-                        </p>
-                        <p
-                          className={cn(
-                            "text-[10px] truncate transition-colors",
-                            isActive ? "text-foreground/60" : "text-muted-foreground/45"
-                          )}
-                        >
-                          {formatDate(session.updated_at)}
-                        </p>
-                      </div>
+                  <div className="flex items-center gap-1 p-1.5">
+                    <input
+                      autoFocus
+                      value={renameValue}
+                      onChange={(e) => setRenameValue(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") commitRename();
+                        if (e.key === "Escape") { setRenamingId(null); setRenameValue(""); }
+                      }}
+                      onBlur={commitRename}
+                      placeholder="Edit canvas name…"
+                      aria-label="Edit canvas name"
+                      className="min-w-0 flex-1 rounded-[9px] border border-border/60 bg-background/80 px-2.5 py-1.5 text-xs text-foreground outline-none placeholder:text-muted-foreground/60 focus:border-foreground/25"
+                    />
+                    <button onClick={commitRename} className="p-1 rounded hover:bg-muted">
+                      <Check className="w-3 h-3 text-foreground" />
                     </button>
-                  )}
-
-                  {renamingId !== session.id && (
-                    <div
+                  </div>
+                ) : (
+                  <button
+                    onClick={() => handleSelectAndClose(session.id)}
+                    className="w-full flex items-center gap-2 p-2.5 md:p-2 rounded-lg text-left transition-colors pr-[78px] hover:bg-muted/30"
+                  >
+                    <SessionIcon
                       className={cn(
-                        "absolute right-2 top-1/2 -translate-y-1/2 flex items-center gap-0.5 transition-opacity",
-                        isMobile || isActive ? "opacity-100" : "opacity-0 group-hover:opacity-100"
+                        "h-[18px] w-[18px] flex-shrink-0 self-center",
+                        isGeneratingHere
+                          ? "animate-pulse text-topic-green"
+                          : activeSessionId === session.id ? "text-foreground" : "text-muted-foreground/55",
                       )}
-                    >
-                      <button
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          startRename(session);
-                        }}
-                        className="p-1.5 md:p-1 rounded hover:bg-muted transition-colors"
-                        title="Rename"
-                      >
-                        <Pencil className="w-3 h-3 text-muted-foreground" />
-                      </button>
-                      <button
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setDeleteConfirmId(session.id);
-                        }}
-                        className="p-1.5 md:p-1 rounded hover:bg-destructive/20 transition-colors"
-                        title="Delete"
-                      >
-                        <X className="w-3 h-3 text-muted-foreground hover:text-destructive" />
-                      </button>
+                      strokeWidth={1.9}
+                    />
+                    <div className="flex-1 min-w-0">
+                      <p className={cn(
+                        "text-xs truncate transition-colors",
+                        activeSessionId === session.id ? "font-semibold text-foreground" : "font-normal text-muted-foreground/60"
+                      )}>{session.name}</p>
+                      <p className={cn(
+                        "text-[10px] truncate",
+                        activeSessionId === session.id ? "text-muted-foreground" : "text-muted-foreground/40"
+                      )}>
+                        {isGeneratingHere ? "Generating…" : formatDate(session.updated_at)}
+                      </p>
                     </div>
-                  )}
-                </div>
+                  </button>
+                )}
+
+                {renamingId !== session.id && (
+                  <div className={cn(
+                    "absolute right-1.5 top-1/2 flex -translate-y-1/2 items-center gap-0.5 rounded-[9px] border border-border/40 bg-background/95 p-0.5 shadow-sm backdrop-blur transition-opacity",
+                    isMobile ? "opacity-100" : "opacity-0 group-hover:opacity-100"
+                  )}>
+                    <button
+                      onClick={(e) => { e.stopPropagation(); downloadSession(session); }}
+                      className="rounded-[7px] p-1.5 transition-colors hover:bg-muted md:p-1"
+                      title="Download board"
+                      aria-label="Download board"
+                    >
+                      <Download className="h-3 w-3 text-muted-foreground" />
+                    </button>
+                    <button
+                      onClick={(e) => { e.stopPropagation(); startRename(session); }}
+                      className="rounded-[7px] p-1.5 transition-colors hover:bg-muted md:p-1"
+                      title="Edit name"
+                      aria-label="Edit name"
+                    >
+                      <Pencil className="h-3 w-3 text-muted-foreground" />
+                    </button>
+                    <button
+                      onClick={(e) => { e.stopPropagation(); setDeleteConfirmId(session.id); }}
+                      className="rounded-[7px] p-1.5 transition-colors hover:bg-destructive/20 md:p-1"
+                      title="Delete"
+                      aria-label="Delete canvas"
+                    >
+                      <X className="h-3 w-3 text-muted-foreground hover:text-destructive" />
+                    </button>
+                  </div>
+                )}
+              </div>
               );
             })
           )}
         </div>
       </div>
 
+      {/* Footer */}
       <div className="border-t border-border/30 px-3 py-2 flex items-center gap-1">
         <button
-          onClick={() => {
-            onOpenSettings();
-            if (isMobile) onToggle();
-          }}
+          onClick={() => { onOpenSettings(); if (isMobile) onToggle(); }}
           className="flex items-center gap-1.5 px-2.5 h-9 md:h-8 rounded-lg hover:bg-muted/60 transition-colors flex-1"
           title="Settings"
         >
           <Settings className="w-4 h-4 text-muted-foreground flex-shrink-0" />
           <span className="text-xs text-muted-foreground font-medium">Settings</span>
+        </button>
+        <button
+          onClick={() => { onOpenRatings(); if (isMobile) onToggle(); }}
+          className="w-8 h-8 flex items-center justify-center rounded-lg hover:bg-muted/60 transition-colors flex-shrink-0"
+          title="Rate links"
+          aria-label="Rate links"
+        >
+          <Star className="w-4 h-4 text-muted-foreground" strokeWidth={1.75} />
         </button>
         {!isMobile && (
           <button
@@ -267,9 +338,10 @@ export function LeftSidebar({
   return (
     <>
       <AnimatePresence mode="wait">
-        {isOpen &&
-          (isMobile ? (
+        {isOpen && (
+          isMobile ? (
             <>
+              {/* Full-screen backdrop */}
               <motion.div
                 initial={{ opacity: 0 }}
                 animate={{ opacity: 1 }}
@@ -278,6 +350,7 @@ export function LeftSidebar({
                 onClick={onToggle}
                 className="absolute inset-0 z-40 bg-black/40"
               />
+              {/* Full-width sidebar */}
               <motion.div
                 initial={{ x: "-100%" }}
                 animate={{ x: 0 }}
@@ -299,10 +372,12 @@ export function LeftSidebar({
             >
               {sidebarContent}
             </motion.div>
-          ))}
+          )
+        )}
       </AnimatePresence>
 
-      <AlertDialog open={!!deleteConfirmId} onOpenChange={(open) => !open && setDeleteConfirmId(null)}>
+      {/* Delete Confirmation Dialog */}
+      <AlertDialog open={!!deleteConfirmId} onOpenChange={(open) => { if (!open) setDeleteConfirmId(null); }}>
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>Delete canvas?</AlertDialogTitle>
